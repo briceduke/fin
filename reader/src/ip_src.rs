@@ -133,6 +133,8 @@ pub struct IpSrc {
     http_tunnel: HashSet<TcpFlow>,
     /// UDP conversations and CIDs for a fresh QUIC connection.
     quic: QuicSeen,
+    /// The capture carries decryption secrets.
+    secrets: bool,
     want_ip: bool,
     want_tls: bool,
     want_http: bool,
@@ -169,6 +171,7 @@ impl IpSrc {
             http_connect: HashMap::new(),
             http_tunnel: HashSet::new(),
             quic: QuicSeen::new(),
+            secrets: false,
             want_ip: ip_src || (!tls_sni && !http_host),
             want_tls: tls_sni,
             want_http: http_host,
@@ -177,8 +180,13 @@ impl IpSrc {
 
     /// The capture carries decryption secrets: tshark may learn QUIC
     /// connection IDs from Handshake and 1-RTT packets, so none are proved.
+    ///
+    /// tshark may also decrypt TLS, WireGuard, and other tunnels and print
+    /// values from inside, so every TCP or UDP payload is counted for the
+    /// TLS and HTTP fields.
     pub fn decryption_secrets(&mut self) {
         self.quic.blind();
+        self.secrets = true;
     }
 
     pub fn walk(&mut self, frame: &Frame<'_>) -> Cell {
@@ -205,6 +213,7 @@ pub fn walk_ip_src(frame: &Frame<'_>, session: &mut IpSrc) -> Cell {
         http_connect: &mut session.http_connect,
         http_tunnel: &mut session.http_tunnel,
         quic: &mut session.quic,
+        secrets: session.secrets,
         want_ip: session.want_ip,
         want_tls: session.want_tls,
         want_http: session.want_http,
@@ -240,6 +249,7 @@ struct Walk<'a> {
     http_connect: &'a mut HashMap<TcpFlow, Option<u32>>,
     http_tunnel: &'a mut HashSet<TcpFlow>,
     quic: &'a mut QuicSeen,
+    secrets: bool,
     want_ip: bool,
     want_tls: bool,
     want_http: bool,
@@ -637,6 +647,7 @@ impl Walk<'_> {
         }
         let pick = self.tables.udp(src, dst);
         self.quic_blind_if_reaches_ip(pick);
+        self.count_if_secrets();
         if self.want_tls || self.want_http {
             if pick.is_vxlan() {
                 self.vxlan(payload);
@@ -684,6 +695,7 @@ impl Walk<'_> {
         }
         let pick = self.tables.tcp(src, dst);
         self.quic_blind_if_reaches_ip(pick);
+        self.count_if_secrets();
         let payload = &bytes[data_off..];
         // tshark 4.6.9 never hands RST payload to dissect_tcp_payload.
         if self.want_tls && !rst {
@@ -1173,6 +1185,14 @@ impl Walk<'_> {
             }
             TCP => self.quic_blind_if_reaches_ip(self.tables.tcp(sport, dport)),
             _ => self.quic.blind(),
+        }
+    }
+
+    /// With decryption secrets tshark may print TLS or HTTP values from
+    /// inside any encrypted payload.
+    fn count_if_secrets(&mut self) {
+        if self.secrets && (self.want_tls || self.want_http) {
+            self.count("decryption-secrets");
         }
     }
 

@@ -60,7 +60,7 @@ pub fn check_pair(output: &PairOutput) -> Result<DiffReport, CountError> {
     Ok(judge(output, &counted))
 }
 
-fn counted_frames(stderr: &str) -> Result<BTreeSet<u64>, CountError> {
+pub(crate) fn counted_frames(stderr: &str) -> Result<BTreeSet<u64>, CountError> {
     let mut frames = BTreeSet::new();
     for line in stderr.lines() {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -137,7 +137,7 @@ fn judge_row(frame: u64, tshark: &str, fin: &str, counted: &BTreeSet<u64>, fault
     }
 }
 
-fn rows(stdout: &str) -> Vec<&str> {
+pub(crate) fn rows(stdout: &str) -> Vec<&str> {
     if stdout.is_empty() {
         return Vec::new();
     }
@@ -151,11 +151,11 @@ fn rows(stdout: &str) -> Vec<&str> {
     lines
 }
 
-fn columns(row: &str) -> Vec<&str> {
+pub(crate) fn columns(row: &str) -> Vec<&str> {
     row.split('\t').collect()
 }
 
-fn values(cell: &str) -> Vec<&str> {
+pub(crate) fn values(cell: &str) -> Vec<&str> {
     if cell.is_empty() {
         Vec::new()
     } else {
