@@ -16,6 +16,23 @@ use crate::tls_sni::{
 };
 use crate::Frame;
 
+mod link;
+
+/// Link types the walker reads. Classic pcap refuses any other.
+pub(crate) const WALKED: [u32; 11] = [
+    link::NULL,
+    ETHERNET,
+    link::TOKEN_RING,
+    link::RAW_12,
+    link::RAW_14,
+    link::RAW,
+    link::LOOP,
+    SLL,
+    link::RAW_IPV4,
+    link::RAW_IPV6,
+    SLL2,
+];
+
 const ETHERNET: u32 = 1;
 const SLL: u32 = 113;
 const SLL2: u32 = 276;
@@ -46,6 +63,8 @@ const IPV6: u8 = 41;
 const ICMPV6: u8 = 58;
 const ETHERIP: u8 = 97;
 const TEB: u16 = 0x6558;
+const R_TAG: u16 = 0xf1c1;
+const R_TAG_LEN: usize = 6;
 const DEPTH: usize = 8;
 
 /// Proved field values from one frame, and a count if the walk stopped short.
@@ -304,6 +323,12 @@ impl Walk<'_> {
             ETHERNET => self.ethernet(bytes),
             SLL => self.sll(bytes),
             SLL2 => self.sll2(bytes),
+            link::RAW | link::RAW_12 | link::RAW_14 => self.raw_ip(bytes),
+            link::RAW_IPV4 => self.ipv4(bytes),
+            link::RAW_IPV6 => self.ipv6(bytes),
+            link::NULL => self.null(bytes),
+            link::LOOP => self.loopback(bytes),
+            link::TOKEN_RING => self.token_ring(bytes),
             _ => self.count("unsupported-link"),
         }
     }
@@ -361,10 +386,23 @@ impl Walk<'_> {
                     self.ethernet(payload);
                 }
             }
+            R_TAG => self.r_tag(payload),
             0x8847 | 0x8848 => self.maybe("mpls", payload),
             0x8863 | 0x8864 => self.maybe("pppoe", payload),
             etype if etype <= 1536 => self.maybe("llc", payload),
             _ => self.maybe("ethertype", payload),
+        }
+    }
+
+    /// IEEE 802.1CB R-TAG: 2 reserved, 2 sequence, 2 ethertype, then the
+    /// `ethertype` dissector (packet-rtag.c and packet-ieee8021cb.c agree).
+    fn r_tag(&mut self, payload: &[u8]) {
+        if payload.len() < R_TAG_LEN {
+            return;
+        }
+        let etype = u16::from_be_bytes([payload[4], payload[5]]);
+        if self.nest() {
+            self.ethertype(etype, &payload[R_TAG_LEN..]);
         }
     }
 

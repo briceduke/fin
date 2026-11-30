@@ -1,3 +1,4 @@
+use crate::ip_src::WALKED;
 use crate::{Capture, CaptureKind, Fault, Frame, MAX_CAPTURED_LENGTH};
 
 pub(crate) const HEADER_LEN: usize = 24;
@@ -47,7 +48,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Layout, Fault> {
     }
     let minor = u16_at(bytes, 6, big_endian);
     let link_type = u32_at(bytes, 20, big_endian);
-    if !matches!(link_type, 1 | 113 | 276) {
+    if !WALKED.contains(&link_type) || aix(bytes, major, minor, link_type) {
         return Err(Fault::UnsupportedLinkType { link_type });
     }
     Ok(Layout {
@@ -94,6 +95,16 @@ fn layout(bytes: &[u8]) -> bool {
         [bytes[0], bytes[1], bytes[2], bytes[3]],
         [0xa1, 0xb2, 0xc3, 0xd4] | [0xa1, 0xb2, 0x3c, 0x4d]
     )
+}
+
+/// libpcap.c reads a microsecond 2.2 file with network 6 as AIX Ethernet,
+/// not Token Ring. fin does not read the AIX variant.
+fn aix(bytes: &[u8], major: u16, minor: u16, link_type: u32) -> bool {
+    let usec = matches!(
+        [bytes[0], bytes[1], bytes[2], bytes[3]],
+        [0xa1, 0xb2, 0xc3, 0xd4] | [0xd4, 0xc3, 0xb2, 0xa1]
+    );
+    usec && (major, minor) == (2, 2) && link_type == 6
 }
 
 fn lengths(major: u16, minor: u16) -> Lengths {

@@ -162,3 +162,19 @@ fn unclaimed_link_type_fails_before_any_frame() {
     assert_eq!(fault.phrase(), "unsupported link type 104");
     assert_eq!(capture.exit_code(), 1);
 }
+
+#[test]
+fn aix_network_6_is_not_token_ring() {
+    // libpcap.c reads a usec 2.2 file with network 6 as AIX Ethernet.
+    let mut bytes = header_version(2, 2, 6);
+    bytes.extend(record(1, 2, 1, 1, &[0xab]));
+    let capture = read_capture(&bytes);
+    assert_eq!(capture.frames.len(), 0);
+    assert_eq!(
+        capture.fault,
+        Some(Fault::UnsupportedLinkType { link_type: 6 })
+    );
+    let mut bytes = header_version(2, 2, 228);
+    bytes.extend(record(1, 2, 1, 1, &[0xab]));
+    assert_eq!(read_capture(&bytes).frames.len(), 1);
+}

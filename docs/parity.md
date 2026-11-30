@@ -37,9 +37,25 @@ Apple M6, release fin, tshark 4.6.9 with an empty config directory.
 | `tls.handshake.extensions_server_name` | 1,252 | 1,251 | 99.9% | 100.0% | 0 |
 | `http.host` | 21,093 | 5,611 | 26.6% | 98.0% | 0 |
 
+## 30 Nov 2026, after link types
+
+Same machine and command. fin now walks Raw IP (101, 12, 14), Raw IPv4 (228), Raw IPv6 (229), Null/Loopback (0), OpenBSD loopback (108), Token Ring (6), and 802.1CB R-TAG.
+
+**Wireshark 4.6.9 `test/captures`:** 202 files, of which 176 have frames; 8 are unread, and tshark prints no `ip.src` in any of them.
+
+| Field | tshark values | fin values | Recall | Exact frames | Violations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ip.src` | 10,182 | 10,162 | 99.8% | 69.8% | 0 |
+| `tls.handshake.extensions_server_name` | 47 | 22 | 46.8% | 69.8% | 0 |
+| `http.host` | 187 | 15 | 8.0% | 69.0% | 0 |
+
+**bigFlows.pcap** is Ethernet, so its figures are unchanged.
+
+The 20 `ip.src` values still missed are counted: 16 in `wireguard-ping-tcp-dsb.pcapng`, where tshark decrypts a tunnel with the file's keys, and 4 in `nfs.pcap`, an FDDI (10) interface fin does not walk.
+
 ## Biggest misses
 
-- **`ip.src`:** link types fin does not read. Raw IPv4 (228) alone is 589 values in `tls-fragmented-handshakes`.
+- **`ip.src`:** on `test/captures`, decrypted tunnels and FDDI. On bigFlows, the paths the walker counts.
 - **Server names:**
   - QUIC hellos split across Initials (`quic-fragmented-handshakes`, 17 names), which is the next change;
   - captures with decryption secrets, which are counted on purpose;

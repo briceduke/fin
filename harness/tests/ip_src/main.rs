@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use harness::{check_pair, run_pair, RunError, TsharkSession};
 
+mod links;
 mod packets;
 
 use packets::*;
@@ -306,6 +307,7 @@ fn cases() -> Vec<(&'static str, Vec<u8>)> {
     let mut files = fixed();
     files.extend(truncations());
     files.extend(random_cases());
+    files.extend(links::cases());
     files.extend(on_disk());
     files
 }

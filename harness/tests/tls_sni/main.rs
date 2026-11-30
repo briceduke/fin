@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use harness::{check_pair, run_pair, RunError, TsharkSession};
 
+mod links;
 mod packets;
 mod quic;
 mod quic_review;
@@ -706,6 +707,7 @@ fn cases() -> Vec<(&'static str, Vec<u8>)> {
     .chain(incomplete_later_handshake_cases())
     .chain(quic::quic_cases())
     .chain(quic_review::quic_review_cases())
+    .chain(links::link_cases())
     .filter(|(_, bytes)| !bytes.is_empty())
     .collect()
 }
