@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "fin-diff"
 path = "src/bin/fin-diff.rs"
 
+[[bin]]
+name = "fin-parity"
+path = "src/bin/fin-parity.rs"
+
 [dev-dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 reader = { path = "../reader" }
