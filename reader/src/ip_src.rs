@@ -17,6 +17,7 @@ use crate::tls_sni::{
 use crate::Frame;
 
 mod link;
+mod sll;
 
 /// Link types the walker reads. Classic pcap refuses any other.
 pub(crate) const WALKED: [u32; 11] = [
@@ -37,8 +38,6 @@ const ETHERNET: u32 = 1;
 const SLL: u32 = 113;
 const SLL2: u32 = 276;
 const ETH_HEADER: usize = 14;
-const SLL_HEADER: usize = 16;
-const SLL2_HEADER: usize = 20;
 const VLAN_TAG: usize = 4;
 const IPV4_SRC: usize = 12;
 const IPV4_MIN: usize = 20;
@@ -339,32 +338,6 @@ impl Walk<'_> {
         }
         let etype = u16::from_be_bytes([bytes[12], bytes[13]]);
         self.ethertype(etype, &bytes[ETH_HEADER..]);
-    }
-
-    fn sll(&mut self, bytes: &[u8]) {
-        if bytes.len() < SLL_HEADER {
-            return;
-        }
-        let proto = u16::from_be_bytes([bytes[14], bytes[15]]);
-        self.cooked(proto, &bytes[SLL_HEADER..]);
-    }
-
-    fn sll2(&mut self, bytes: &[u8]) {
-        if bytes.len() < SLL2_HEADER {
-            return;
-        }
-        let proto = u16::from_be_bytes([bytes[0], bytes[1]]);
-        self.cooked(proto, &bytes[SLL2_HEADER..]);
-    }
-
-    fn cooked(&mut self, proto: u16, payload: &[u8]) {
-        if proto <= 1536 {
-            if !payload.is_empty() {
-                self.count("llc");
-            }
-            return;
-        }
-        self.ethertype(proto, payload);
     }
 
     fn ethertype(&mut self, mut etype: u16, mut payload: &[u8]) {

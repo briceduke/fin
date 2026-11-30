@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use harness::{check_pair, run_pair, RunError, TsharkSession};
 
+mod link_files;
 mod links;
 mod packets;
 
@@ -308,6 +309,7 @@ fn cases() -> Vec<(&'static str, Vec<u8>)> {
     files.extend(truncations());
     files.extend(random_cases());
     files.extend(links::cases());
+    files.extend(link_files::cases());
     files.extend(on_disk());
     files
 }

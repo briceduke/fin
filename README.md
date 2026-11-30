@@ -58,7 +58,14 @@ fin -r capture.pcapng -T fields -e ip.src -e tls.handshake.extensions_server_nam
 - **Files:** classic pcap and pcapng.
 - **Link types:** Ethernet (with 802.1CB R-TAG), Linux cooked capture (SLL and SLL2), Raw IP (101, 12, 14), Raw IPv4 (228), Raw IPv6 (229), Null/Loopback (0), OpenBSD loopback (108), and Token Ring (6) with LLC/SNAP.
 
-Inside those, PPP-in-HDLC, source-routed Token Ring, and LLC without an Ethernet SNAP header are counted. Any other field, flag, or display filter is an error, never a silently empty column. On a classic pcap, any other link type is an error too: the file fails before any row. So is a microsecond pcap 2.2 with link type 6, which tshark reads as AIX Ethernet. A pcapng file can mix interfaces, and an unsupported interface there is a counted frame. fin prints numeric addresses and never looks up names.
+Inside those, fin counts the frames it cannot prove:
+
+- PPP-in-HDLC on Raw IP or Null (`ppp`);
+- a Null or Loop family of OSI, AppleTalk, or IPX (`null-family`), and a Null word that becomes an ethertype fin does not walk or one at or below 1536 (`ethertype`, `llc`, and the like);
+- source-routed Token Ring (`token-ring-route`), LLC that is not a UI frame with SNAP, and SNAP with an OUI other than 000000 or 0000f8 (`llc`);
+- an SLL or SLL2 frame with hatype ARPHRD_NETLINK (`netlink`), and a protocol other than IPv4, IPv6, or Ethernet bridging on hatype ARPHRD_IPGRE or ARPHRD_IP6GRE, which tshark looks up in `gre.proto` (`gre`).
+
+Any other field, flag, or display filter is an error, never a silently empty column. On a classic pcap, any other link type is an error too: the file fails before any row. So is a microsecond pcap 2.2 with link type 6, which tshark reads as AIX Ethernet. A pcapng file can mix interfaces, and an unsupported interface there is a counted frame. fin prints numeric addresses and never looks up names.
 
 ## Build order
 
