@@ -313,6 +313,20 @@ pub fn parse_client_hello_sni(hello: &[u8]) -> Option<Vec<String>> {
     Some(names)
 }
 
+/// One whole ClientHello handshake message, nothing after it. QUIC CRYPTO
+/// data reuses the TCP hello rules, including an uncertain last extension.
+pub(crate) fn hello_names(msg: &[u8]) -> Option<(Vec<String>, Option<&'static str>)> {
+    if msg.len() < 4 || msg[0] != HANDSHAKE_CLIENT_HELLO || 4 + u24(&msg[1..4]) != msg.len() {
+        return None;
+    }
+    let body = &msg[4..];
+    let names = parse_client_hello_sni(body)?;
+    Some((
+        names,
+        last_ext_uncertain(body).then_some("tls-hello-ext-uncertain"),
+    ))
+}
+
 fn last_ext_uncertain(hello: &[u8]) -> bool {
     let Some((mut offset, ext_end)) = hello_ext_range(hello) else {
         return false;
@@ -425,11 +439,13 @@ fn quic_initial_at(bytes: &[u8]) -> bool {
     if first & 0xc0 != 0xc0 {
         return false;
     }
-    if (first >> 4) & 0x03 != 0 {
-        return false;
-    }
     let version = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     if version == 0 {
+        return false;
+    }
+    // QUIC v2 (RFC 9369) moves Initial to long packet type 1.
+    let initial_type = if version == 0x6b33_43cf { 1 } else { 0 };
+    if (first >> 4) & 0x03 != initial_type {
         return false;
     }
     let dcid_len = bytes[5] as usize;
@@ -457,8 +473,9 @@ fn skip_quic_long(bytes: &[u8]) -> Option<&[u8]> {
     if scid_len > 20 || offset > bytes.len() {
         return None;
     }
-    let ty = (first >> 4) & 0x03;
-    if ty == 0 {
+    let version = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let initial_type = if version == 0x6b33_43cf { 1 } else { 0 };
+    if (first >> 4) & 0x03 == initial_type {
         let (token_len, n) = quic_varint(&bytes[offset..])?;
         offset = offset.checked_add(n)?.checked_add(token_len)?;
     }
@@ -467,7 +484,7 @@ fn skip_quic_long(bytes: &[u8]) -> Option<&[u8]> {
     bytes.get(offset..)
 }
 
-fn quic_varint(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn quic_varint(bytes: &[u8]) -> Option<(usize, usize)> {
     let first = *bytes.first()?;
     let n = 1usize << (first >> 6);
     if bytes.len() < n {

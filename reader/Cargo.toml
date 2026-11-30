@@ -10,3 +10,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "bench"
 path = "src/bin/bench.rs"
+
+[dependencies]
+aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+hkdf = "0.12"
+sha2 = { version = "0.10", default-features = false }

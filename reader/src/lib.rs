@@ -8,6 +8,8 @@ mod options;
 mod pcap;
 mod pcapng;
 pub mod ports;
+pub mod quic;
+mod quic_heur;
 mod tls_sni;
 
 pub use ip_src::{Cell, IpSrc};
