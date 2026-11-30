@@ -120,8 +120,8 @@ fn captured_length_262144_is_a_frame() {
 }
 
 #[test]
-fn linux_cooked_link_types_open() {
-    for link_type in [113, 276] {
+fn walked_link_types_open() {
+    for link_type in [0, 6, 12, 14, 101, 108, 113, 228, 229, 276] {
         let mut bytes = header(LE_USEC, 65535, link_type);
         push_packet(&mut bytes, 1, 0, 1, &[0x01]);
         let capture = read_capture(&bytes);

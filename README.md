@@ -56,9 +56,16 @@ fin -r capture.pcapng -T fields -e ip.src -e tls.handshake.extensions_server_nam
 - **Fields:** `ip.src` (the IPv4 source address), `tls.handshake.extensions_server_name` (the TLS server name), and `http.host` (the HTTP/1.x Host header).
 - **Flags:** `-r`, `-n`, `-T fields`, `-e`, and `-o tcp.reassemble_out_of_order:TRUE`.
 - **Files:** classic pcap and pcapng.
-- **Link types:** Ethernet, Linux cooked capture (SLL and SLL2).
+- **Link types:** Ethernet (with 802.1CB R-TAG), Linux cooked capture (SLL and SLL2), Raw IP (101, 12, 14), Raw IPv4 (228), Raw IPv6 (229), Null/Loopback (0), OpenBSD loopback (108), and Token Ring (6) with LLC/SNAP.
 
-Any other field, flag, or display filter is an error, never a silently empty column. On a classic pcap, any other link type is an error too: the file fails before any row. A pcapng file can mix interfaces, and an unsupported interface there is a counted frame. fin prints numeric addresses and never looks up names.
+Inside those, fin counts the frames it cannot prove:
+
+- PPP-in-HDLC on Raw IP or Null (`ppp`);
+- a Null or Loop family of OSI, AppleTalk, or IPX (`null-family`), and a Null word that becomes an ethertype fin does not walk or one at or below 1536 (`ethertype`, `llc`, and the like);
+- source-routed Token Ring (`token-ring-route`), LLC that is not a UI frame with SNAP, and SNAP with an OUI other than 000000 or 0000f8 (`llc`);
+- an SLL or SLL2 frame with hatype ARPHRD_NETLINK (`netlink`), and a protocol other than IPv4, IPv6, or Ethernet bridging on hatype ARPHRD_IPGRE or ARPHRD_IP6GRE, which tshark looks up in `gre.proto` (`gre`).
+
+Any other field, flag, or display filter is an error, never a silently empty column. On a classic pcap, any other link type is an error too: the file fails before any row. So is a microsecond pcap 2.2 with link type 6, which tshark reads as AIX Ethernet. A pcapng file can mix interfaces, and an unsupported interface there is a counted frame. fin prints numeric addresses and never looks up names.
 
 ## Build order
 
@@ -66,7 +73,7 @@ Each step is checked against the one before it.
 
 1. The checker and a corpus of test captures. Done.
 2. The sequential reader. Done. `read_capture` reads a file front to back on one core and returns frames: link type and the captured bytes. Tests cover the four pcap magics, pcapng blocks, and the file faults tshark 4.6.9 raises, including ISB, NRB, DSB, custom blocks, and systemd journal export.
-3. `ip.src`. Done. The walker covers Ethernet, classic SLL, SLL2, VLAN, QinQ, IPv4, IPv6 extension headers, ICMP errors, IP-in-IP, and VXLAN. UDP/TCP use the snapshotted tshark 4.6.9 port table. Any path it cannot prove is counted on stderr. HTTP is not in this step.
+3. `ip.src`. Done. The walker covers Ethernet, classic SLL, SLL2, Raw IP, Null/Loopback, Token Ring, VLAN, QinQ, R-TAG, IPv4, IPv6 extension headers, ICMP errors, IP-in-IP, and VXLAN. UDP/TCP use the snapshotted tshark 4.6.9 port table. Any path it cannot prove is counted on stderr. HTTP is not in this step.
 4. The chunk split. Removed. Classic pcap uses `read_capture` on one core, same as pcapng.
 5. TLS server names. Done. ClientHello `server_name` / `host_name`. An in-order split of one TLS record prints the name on the completing segment. Out-of-order stitches, a second TLS record, QUIC, or DTLS are counted. Notes: `docs/tls-sni.md`.
 6. HTTP. Done. `http.host` from HTTP/1.x requests and responses whose headers and body fit in one TCP segment on the snapshotted HTTP ports. Split headers, body desegment, Transfer-Encoding, HTTP/2, HTTP over TLS, and heuristic ports are counted. Notes: `docs/http-host.md`.

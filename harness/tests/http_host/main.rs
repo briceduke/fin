@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use harness::{check_pair, run_pair, RunError, TsharkSession};
 
+mod links;
 mod packets;
 
 use packets::*;
@@ -1621,6 +1622,7 @@ fn cases() -> Vec<(&'static str, Vec<u8>)> {
             file,
         ));
     }
+    out.extend(links::link_cases());
     out.extend(on_disk());
     out.into_iter()
         .filter(|(_, bytes)| !bytes.is_empty())
