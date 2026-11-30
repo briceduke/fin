@@ -36,9 +36,15 @@ impl<'a> Initial<'a> {
     }
 
     pub fn seal(&self) -> Vec<u8> {
-        let keys = client_initial_keys(self.version, self.dcid).unwrap();
         let ty = if self.version == V2 { 1 } else { 0 };
-        let mut header = vec![0xc0 | (ty << 4) | (self.pn_len as u8 - 1)];
+        self.seal_first(0xc0 | (ty << 4) | (self.pn_len as u8 - 1))
+    }
+
+    /// Seal with a chosen unprotected first byte. Header protection still
+    /// covers only the low nibble, so a cleared fixed bit stays visible.
+    pub fn seal_first(&self, first: u8) -> Vec<u8> {
+        let keys = client_initial_keys(self.version, self.dcid).unwrap();
+        let mut header = vec![first];
         header.extend_from_slice(&self.version.to_be_bytes());
         header.push(self.dcid.len() as u8);
         header.extend_from_slice(self.dcid);
@@ -133,6 +139,18 @@ pub fn quic_cases() -> Vec<(&'static str, Vec<u8>)> {
                 ..Initial::new(crypto(0, &hello))
             }
             .seal()),
+        ),
+        (
+            "quic-v1-fixed-bit-clear",
+            one(&Initial::new(crypto(0, &hello)).seal_first(0x80)),
+        ),
+        (
+            "quic-v2-fixed-bit-clear",
+            one(&Initial {
+                version: V2,
+                ..Initial::new(crypto(0, &hello))
+            }
+            .seal_first(0x90)),
         ),
         (
             "quic-no-sni",
@@ -270,6 +288,8 @@ pub fn quic_cases() -> Vec<(&'static str, Vec<u8>)> {
 pub const PROVED: &[&str] = &[
     "quic-v1-sni",
     "quic-v2-sni",
+    "quic-v1-fixed-bit-clear",
+    "quic-v2-fixed-bit-clear",
     "quic-no-sni",
     "quic-pn-len-4",
     "quic-dcid-20-no-scid",

@@ -149,7 +149,8 @@ pub fn looks_like_dtls_handshake(payload: &[u8]) -> bool {
 }
 
 /// QUIC Initial long header, including a coalesced Initial after another
-/// long-header packet.
+/// long-header packet. tshark 4.6.9 `dissect_quic_heur` gates on the
+/// long-header bit only, so the fixed bit is not required.
 pub fn looks_like_quic_initial(payload: &[u8]) -> bool {
     if quic_initial_at(payload) {
         return true;
@@ -436,7 +437,8 @@ fn quic_initial_at(bytes: &[u8]) -> bool {
         return false;
     }
     let first = bytes[0];
-    if first & 0xc0 != 0xc0 {
+    // tshark 4.6.9 dissect_quic_heur: flags & 0x80. The fixed bit is not a gate.
+    if first & 0x80 == 0 {
         return false;
     }
     let version = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
@@ -461,7 +463,7 @@ fn skip_quic_long(bytes: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let first = bytes[0];
-    if first & 0xc0 != 0xc0 {
+    if first & 0x80 == 0 {
         return None;
     }
     let dcid_len = bytes[5] as usize;
@@ -943,5 +945,23 @@ mod tests {
             parse_client_hello_sni(body).as_deref(),
             Some(["quic.example".to_string()].as_slice())
         );
+    }
+
+    fn quic_header(first: u8, version: u32) -> Vec<u8> {
+        let mut p = vec![first];
+        p.extend_from_slice(&version.to_be_bytes());
+        p.push(8);
+        p.extend_from_slice(&[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]);
+        p.push(0);
+        p.resize(15, 0);
+        p
+    }
+
+    #[test]
+    fn quic_initial_does_not_require_the_fixed_bit() {
+        assert!(looks_like_quic_initial(&quic_header(0x80, 1)));
+        assert!(looks_like_quic_initial(&quic_header(0x90, 0x6b33_43cf)));
+        assert!(looks_like_quic_initial(&quic_header(0xc0, 1)));
+        assert!(!looks_like_quic_initial(&quic_header(0x00, 1)));
     }
 }
