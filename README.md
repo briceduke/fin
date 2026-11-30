@@ -2,7 +2,7 @@
 
 > TLS server names on a 368 MB capture: 0.206 seconds, against 6.39 seconds for tshark 4.6.9. 791,615 frames, 1,251 proved names.
 
-**Status:** `fin -r <file> [-n] -T fields -e ip.src`, `-e tls.handshake.extensions_server_name`, and `-e http.host` map the file and print the field. Classic pcap, pcapng, and stdin use the sequential reader. Next is QUIC Initials.
+**Status:** `fin -r <file> [-n] -T fields -e ip.src`, `-e tls.handshake.extensions_server_name`, and `-e http.host` map the file and print the field. Classic pcap, pcapng, and stdin use the sequential reader. QUIC v1/v2 Initials print server names from one datagram. Next is CRYPTO reassembly across Initials.
 
 fin is an open-source packet analyzer.
 
@@ -71,7 +71,9 @@ Each step is checked against the one before it.
 5. TLS server names. Done. ClientHello `server_name` / `host_name`. An in-order split of one TLS record prints the name on the completing segment. Out-of-order stitches, a second TLS record, QUIC, or DTLS are counted. Notes: `docs/tls-sni.md`.
 6. HTTP. Done. `http.host` from HTTP/1.x requests and responses whose headers and body fit in one TCP segment on the snapshotted HTTP ports. Split headers, body desegment, Transfer-Encoding, HTTP/2, HTTP over TLS, and heuristic ports are counted. Notes: `docs/http-host.md`.
 
-After HTTP, QUIC Initials are decrypted and read with the same ClientHello parser. The index, the Parquet export, and the desktop app follow.
+7. QUIC Initials. Done for one datagram. A fresh v1 or v2 client Initial is decrypted and its ClientHello read with the TCP parser. Split or shuffled CRYPTO frames, two-packet hellos, and any state fin cannot see are counted. Notes: `docs/quic-sni.md`.
+
+Next is CRYPTO reassembly across Initials. The index, the Parquet export, and the desktop app follow.
 
 ## Frame walk, 10 Oct 2026
 
@@ -96,6 +98,17 @@ Linux VM, 4 cores. One warmup, then the median of three, warm cache. Release `fi
 | `ip.src` | 1,000,000 QinQ + IPv4 + UDP, 82 MB | 6.74 s | 0.343 s |
 
 791,615 frames compared on bigFlows. 1,251 proved names against tshark's 1,252. The one miss is a ClientHello on TCP 5222 (XMPP STARTTLS); it is counted.
+
+## bigFlows again, 29 Nov 2026
+
+Apple M6, 12 cores, macOS. Same method, at commit 4c6acc9. The checker passes both queries.
+
+| Query | tshark 4.6.9 | fin | Proved |
+| --- | ---: | ---: | ---: |
+| TLS server name | 3.25 s | 0.236 s | 1,251 of 1,252 |
+| `http.host` | 3.38 s | 0.120 s | 5,611 of 21,093 |
+
+The October fin binary took 0.598 s for server names on this machine, so the November changes made it faster, not slower.
 
 ## License
 

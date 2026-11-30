@@ -17,7 +17,7 @@ The ClientHello `server_name` extension. tshark prints every ServerName, not onl
 
 The TLS port table is the same tshark 4.6.9 snapshot as `ip.src`. An unregistered port pair still runs the TLS record heuristic. A named non-TLS port whose payload looks like a handshake is counted; STARTTLS is not parsed.
 
-A payload proves at most one ClientHello. Leftover, CCS, GREASE after CCS, a later hello in that payload, and a last ClientHello extension whose throw fin cannot prove are counted. `parse_client_hello_sni` reads a hello body so QUIC Initials can reuse it.
+A payload proves at most one ClientHello. Leftover, CCS, GREASE after CCS, a later hello in that payload, and a last ClientHello extension whose throw fin cannot prove are counted. QUIC Initials reuse the same hello rules; see `docs/quic-sni.md`.
 
 ## Out of scope
 
@@ -29,6 +29,6 @@ These frames are counted when they look like a TLS/DTLS/QUIC handshake, and left
 | ClientHello length past this TLS record | tshark stitches records; v1 does not. |
 | Leftover, CCS, GREASE, later hello in the same payload | Counted, not walked. |
 | DTLS | UDP. Handshake records are counted. |
-| QUIC Initial | UDP. Counted, not decrypted. |
+| QUIC Initial not proved fresh and whole | See `docs/quic-sni.md`. |
 | IP fragment carrying TLS | Stream field on a fragment is unclaimed. |
 | SSLv2 ClientHello | No SNI extension. |

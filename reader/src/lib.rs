@@ -8,6 +8,10 @@ mod options;
 mod pcap;
 mod pcapng;
 pub mod ports;
+pub mod quic;
+mod quic_heur;
+mod quic_seen;
+mod quic_wire;
 mod tls_sni;
 
 pub use ip_src::{Cell, IpSrc};
@@ -39,6 +43,9 @@ pub struct Frame<'a> {
 pub struct Capture<'a> {
     pub frames: Vec<Frame<'a>>,
     pub fault: Option<Fault>,
+    /// A pcapng Decryption Secrets Block was read. tshark 4.6.9 then
+    /// decrypts traffic fin does not.
+    pub secrets: bool,
     after_packet: bool,
 }
 
@@ -159,6 +166,7 @@ impl<'a> Capture<'a> {
         Self {
             frames,
             fault: None,
+            secrets: false,
             after_packet: false,
         }
     }
@@ -167,6 +175,7 @@ impl<'a> Capture<'a> {
         Self {
             frames,
             fault: Some(fault),
+            secrets: false,
             after_packet,
         }
     }

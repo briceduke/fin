@@ -12,4 +12,5 @@ name = "fin-diff"
 path = "src/bin/fin-diff.rs"
 
 [dev-dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 reader = { path = "../reader" }

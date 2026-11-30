@@ -71,6 +71,9 @@ fn write_rows(name: &str, capture: reader::Capture<'_>, fields: &[Field]) -> io:
     let want_tls = fields.contains(&Field::TlsSni);
     let want_http = fields.contains(&Field::HttpHost);
     let mut session = IpSrc::fields(want_ip, want_tls, want_http);
+    if capture.secrets {
+        session.decryption_secrets();
+    }
     let mut counted = Vec::new();
     let mut stdout_open = true;
     for (index, frame) in capture.frames.iter().enumerate() {

@@ -7,10 +7,12 @@ use crate::http_host::{
     looks_like_http2_preface, looks_like_http_heuristic, parse_http_pending, HttpParse, HttpProved,
 };
 use crate::ports::{snapshot, PortPick, PortTables};
+use crate::quic::{client_initial_sni, looks_like_quic_initial, QuicSni};
+use crate::quic_heur::only_quic_heuristic_claims;
+use crate::quic_seen::QuicSeen;
 use crate::tls_sni::{
-    draft_after_claimed, looks_like_dtls_handshake, looks_like_quic_initial,
-    looks_like_tls_handshake, parse_tls, parse_tls_seen, truncated_handshake_prefix, TlsOutcome,
-    TlsParse,
+    draft_after_claimed, looks_like_dtls_handshake, looks_like_tls_handshake, parse_tls,
+    parse_tls_seen, truncated_handshake_prefix, TlsOutcome, TlsParse,
 };
 use crate::Frame;
 
@@ -56,17 +58,17 @@ pub struct Cell {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum FlowHost {
+pub(crate) enum FlowHost {
     V4(Ipv4Addr),
     V6([u8; 16]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct TcpFlow {
-    src: FlowHost,
-    dst: FlowHost,
-    sport: u16,
-    dport: u16,
+pub(crate) struct TcpFlow {
+    pub(crate) src: FlowHost,
+    pub(crate) dst: FlowHost,
+    pub(crate) sport: u16,
+    pub(crate) dport: u16,
 }
 
 impl TcpFlow {
@@ -129,6 +131,8 @@ pub struct IpSrc {
     http_connect: HashMap<TcpFlow, Option<u32>>,
     /// Conversation switched off HTTP; later Hosts are counted `http-tunnel`.
     http_tunnel: HashSet<TcpFlow>,
+    /// UDP conversations and CIDs for a fresh QUIC connection.
+    quic: QuicSeen,
     want_ip: bool,
     want_tls: bool,
     want_http: bool,
@@ -164,10 +168,17 @@ impl IpSrc {
             http_sstp: HashSet::new(),
             http_connect: HashMap::new(),
             http_tunnel: HashSet::new(),
+            quic: QuicSeen::new(),
             want_ip: ip_src || (!tls_sni && !http_host),
             want_tls: tls_sni,
             want_http: http_host,
         }
+    }
+
+    /// The capture carries decryption secrets: tshark may learn QUIC
+    /// connection IDs from Handshake and 1-RTT packets, so none are proved.
+    pub fn decryption_secrets(&mut self) {
+        self.quic.blind();
     }
 
     pub fn walk(&mut self, frame: &Frame<'_>) -> Cell {
@@ -193,6 +204,7 @@ pub fn walk_ip_src(frame: &Frame<'_>, session: &mut IpSrc) -> Cell {
         http_sstp: &mut session.http_sstp,
         http_connect: &mut session.http_connect,
         http_tunnel: &mut session.http_tunnel,
+        quic: &mut session.quic,
         want_ip: session.want_ip,
         want_tls: session.want_tls,
         want_http: session.want_http,
@@ -200,6 +212,7 @@ pub fn walk_ip_src(frame: &Frame<'_>, session: &mut IpSrc) -> Cell {
         flow_dst: None,
         depth: 0,
         tcp_syn: false,
+        icmp_quote: false,
     };
     walk.link(frame.link_type, frame.captured);
     Cell {
@@ -226,6 +239,7 @@ struct Walk<'a> {
     http_sstp: &'a mut HashSet<TcpFlow>,
     http_connect: &'a mut HashMap<TcpFlow, Option<u32>>,
     http_tunnel: &'a mut HashSet<TcpFlow>,
+    quic: &'a mut QuicSeen,
     want_ip: bool,
     want_tls: bool,
     want_http: bool,
@@ -234,10 +248,33 @@ struct Walk<'a> {
     depth: usize,
     /// This TCP segment has SYN; tshark 4.6.9 nxtseq is seq+len+1.
     tcp_syn: bool,
+    /// Walking a packet quoted by ICMP; QUIC there is never proved.
+    icmp_quote: bool,
 }
 
 impl Walk<'_> {
     fn count(&mut self, reason: &'static str) {
+        // Any reason not listed may hide IP that tshark walks and fin does
+        // not, so later QUIC is unproved. Fragments and ICMP quotes are
+        // handled where they are read.
+        let after_transport = reason.starts_with("quic")
+            || matches!(
+                reason,
+                "tls-handshake"
+                    | "tls-hello-ext-uncertain"
+                    | "http"
+                    | "http-heuristic"
+                    | "http-over-tls"
+                    | "http-udp"
+                    | "dtls"
+                    | "fragment"
+                    | "icmp"
+                    | "heuristics"
+                    | "may-reject"
+            );
+        if self.want_tls && !after_transport {
+            self.quic.blind();
+        }
         if self.counted.is_none() {
             self.counted = Some(reason);
         }
@@ -369,6 +406,7 @@ impl Walk<'_> {
             take_len(rest, total - ihl)
         };
         if more || offset != 0 {
+            self.quic_fragment(proto, offset == 0, payload);
             self.count("fragment");
             return;
         }
@@ -441,6 +479,7 @@ impl Walk<'_> {
                     next = rest[0];
                     rest = &rest[8..];
                     if more || frag_off != 0 {
+                        self.quic_fragment(next, frag_off == 0, rest);
                         self.count("fragment");
                         return;
                     }
@@ -512,6 +551,18 @@ impl Walk<'_> {
             return;
         }
         if matches!(bytes[0], 1..=4) && bytes.len() > ICMP_HEADER + IPV6_HEADER {
+            let inner = &bytes[ICMP_HEADER..];
+            self.taint_quoted(
+                FlowHost::V6(v6(&inner[8..24])),
+                FlowHost::V6(v6(&inner[24..40])),
+            );
+            if inner[6] == UDP {
+                let (src, dst) = (
+                    FlowHost::V6(v6(&inner[8..24])),
+                    FlowHost::V6(v6(&inner[24..40])),
+                );
+                self.quote_ports(&inner[IPV6_HEADER..], src, dst);
+            }
             self.count("icmp");
         }
     }
@@ -521,11 +572,22 @@ impl Walk<'_> {
             return;
         }
         if bytes[0] >> 4 == 6 {
+            self.icmp_quote = true;
             self.ipv6(bytes);
             return;
         }
         if bytes[0] >> 4 != 4 {
             return;
+        }
+        if bytes.len() >= IPV4_MIN {
+            let src = Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
+            let dst = Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]);
+            self.taint_quoted(FlowHost::V4(src), FlowHost::V4(dst));
+            let ihl = (bytes[0] & 0x0f) as usize * 4;
+            if bytes[9] == UDP && ihl >= IPV4_MIN {
+                let udp = bytes.get(ihl..).unwrap_or(&[]);
+                self.quote_ports(udp, FlowHost::V4(src), FlowHost::V4(dst));
+            }
         }
         let ihl = (bytes[0] & 0x0f) as usize * 4;
         if ihl < IPV4_MIN {
@@ -564,17 +626,24 @@ impl Walk<'_> {
         } else {
             take_len(rest, ulen - UDP_HEADER)
         };
+        let cut = ulen >= UDP_HEADER && rest.len() < ulen - UDP_HEADER;
         if payload.is_empty() {
+            if self.want_tls {
+                if let Some(flow) = self.tcp_flow(src, dst) {
+                    self.quic.taint_flow(flow.conversation());
+                }
+            }
             return;
         }
         let pick = self.tables.udp(src, dst);
+        self.quic_blind_if_reaches_ip(pick);
         if self.want_tls || self.want_http {
             if pick.is_vxlan() {
                 self.vxlan(payload);
                 return;
             }
             if self.want_tls {
-                self.tls_from_udp(payload);
+                self.tls_from_udp(src, dst, pick, payload, cut);
             }
             if self.want_http {
                 if looks_like_http_heuristic(payload) {
@@ -614,6 +683,7 @@ impl Walk<'_> {
             return;
         }
         let pick = self.tables.tcp(src, dst);
+        self.quic_blind_if_reaches_ip(pick);
         let payload = &bytes[data_off..];
         // tshark 4.6.9 never hands RST payload to dissect_tcp_payload.
         if self.want_tls && !rst {
@@ -1021,11 +1091,120 @@ impl Walk<'_> {
         Some((outcome, buf))
     }
 
-    fn tls_from_udp(&mut self, payload: &[u8]) {
+    /// `cut` is a datagram shorter than its UDP length. tshark's heuristics
+    /// and decryption see the reported length, so nothing is proved.
+    fn tls_from_udp(&mut self, sport: u16, dport: u16, pick: PortPick, payload: &[u8], cut: bool) {
+        let flow = self.tcp_flow(sport, dport).map(TcpFlow::conversation);
+        let fresh = self.quic.fresh(flow, payload) && !cut;
+        self.quic_from_udp(flow, fresh, sport, dport, pick, payload);
+        self.quic.learn(flow, payload);
+        self.quic.after(flow);
+    }
+
+    fn quic_from_udp(
+        &mut self,
+        flow: Option<TcpFlow>,
+        fresh: bool,
+        sport: u16,
+        dport: u16,
+        pick: PortPick,
+        payload: &[u8],
+    ) {
         if looks_like_dtls_handshake(payload) {
             self.count("dtls");
-        } else if looks_like_quic_initial(payload) {
+            return;
+        }
+        if !looks_like_quic_initial(payload) {
+            return;
+        }
+        // tshark 4.6.9 reaches dissect_quic_heur only after port dissectors,
+        // and any enabled UDP heuristic may run first.
+        let (Some(flow), true) = (flow, fresh) else {
             self.count("quic");
+            return;
+        };
+        if self.icmp_quote
+            || pick.name.is_some()
+            || !only_quic_heuristic_claims(sport, dport, payload)
+        {
+            self.count("quic");
+            return;
+        }
+        self.quic.claim(flow);
+        match client_initial_sni(payload) {
+            QuicSni::Names(names, counted) => {
+                self.tls_sni.extend(names);
+                if let Some(reason) = counted {
+                    self.count(reason);
+                }
+            }
+            QuicSni::Count(reason) => self.count(reason),
+        }
+    }
+
+    /// An IP fragment or ICMP-quoted packet may carry UDP that tshark
+    /// dissects and fin does not, so neither direction is a fresh QUIC flow.
+    /// tshark reassembles the datagram that fin counts. Only a first UDP
+    /// fragment shows ports; anything else may hide inner IP.
+    fn quic_fragment(&mut self, proto: u8, first: bool, payload: &[u8]) {
+        if !self.want_tls {
+            return;
+        }
+        if let (Some(a), Some(b)) = (self.flow_src, self.flow_dst) {
+            self.quic.taint_hosts(a, b);
+        }
+        if !first {
+            return;
+        }
+        let Some((sport, dport)) = udp_ports(payload) else {
+            self.quic.blind();
+            return;
+        };
+        match proto {
+            UDP => {
+                if let Some(flow) = self.tcp_flow(sport, dport) {
+                    self.quic.taint_flow(flow.conversation());
+                }
+                // tshark reassembles and may open an Initial fin cannot.
+                if looks_like_quic_initial(&payload[UDP_HEADER..]) {
+                    self.quic.blind();
+                }
+                self.quic.learn(None, &payload[UDP_HEADER..]);
+            }
+            TCP => self.quic_blind_if_reaches_ip(self.tables.tcp(sport, dport)),
+            _ => self.quic.blind(),
+        }
+    }
+
+    fn quic_blind_if_reaches_ip(&mut self, pick: PortPick) {
+        if self.want_tls && pick.reaches_ip && !pick.is_vxlan() {
+            self.quic.blind();
+        }
+    }
+
+    /// A quoted UDP header on the LLS port may feed the ALC table.
+    /// tshark dissects the quoted UDP, including QUIC connection tracking
+    /// and the LLS table, so fin learns from it too.
+    fn quote_ports(&mut self, udp: &[u8], src: FlowHost, dst: FlowHost) {
+        if !self.want_tls {
+            return;
+        }
+        if let Some((sport, dport)) = udp_ports(udp) {
+            let flow = TcpFlow {
+                src,
+                dst,
+                sport,
+                dport,
+            }
+            .conversation();
+            self.quic.taint_flow(flow);
+            self.quic.learn(Some(flow), &udp[UDP_HEADER..]);
+        }
+    }
+
+    fn taint_quoted(&mut self, a: FlowHost, b: FlowHost) {
+        if self.want_tls {
+            self.quic.taint_hosts(a, b);
         }
     }
 
@@ -1055,6 +1234,12 @@ impl Walk<'_> {
             self.ethernet(&bytes[VXLAN_HEADER..]);
         }
     }
+}
+
+fn v6(bytes: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(bytes);
+    out
 }
 
 fn udp_ports(bytes: &[u8]) -> Option<(u16, u16)> {

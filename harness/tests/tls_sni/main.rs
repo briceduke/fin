@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 use harness::{check_pair, run_pair, RunError, TsharkSession};
 
 mod packets;
+mod quic;
+mod quic_review;
 
 use packets::*;
 
@@ -36,6 +38,30 @@ fn tls_sni_matches_tshark_469() {
         "tshark 4.6.9 mismatches:\n{}",
         faults.join("\n")
     );
+}
+
+#[test]
+fn quic_initials_prove_without_a_count() {
+    let fin = fin_bin();
+    for (name, file) in quic::quic_cases() {
+        if !quic::PROVED.contains(&name) {
+            continue;
+        }
+        let path = work_dir().join(format!("{name}.pcap"));
+        fs::write(&path, &file).unwrap();
+        let output = Command::new(&fin)
+            .arg("-r")
+            .arg(&path)
+            .args(["-n", "-T", "fields", "-e", FIELD])
+            .output()
+            .expect("fin");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: stderr={stderr:?}");
+        if name != "quic-no-sni" {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains(".example"), "{name}: stdout={stdout:?}");
+        }
+    }
 }
 
 #[test]
@@ -678,6 +704,8 @@ fn cases() -> Vec<(&'static str, Vec<u8>)> {
     .chain(complete_grease_leftover_cases())
     .chain(incomplete_grease_handshake_cases())
     .chain(incomplete_later_handshake_cases())
+    .chain(quic::quic_cases())
+    .chain(quic_review::quic_review_cases())
     .filter(|(_, bytes)| !bytes.is_empty())
     .collect()
 }

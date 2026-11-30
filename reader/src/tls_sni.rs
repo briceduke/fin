@@ -22,6 +22,7 @@ const EXT_STATUS_REQUEST_V2: u16 = 17;
 const EXT_PRE_SHARED_KEY: u16 = 41;
 const EXT_CERTIFICATE_AUTHORITIES: u16 = 47;
 const EXT_OID_FILTERS: u16 = 48;
+const EXT_QUIC_TP: u16 = 57;
 
 /// Result of one TCP payload, plus whether tshark would keep this conversation
 /// as TLS.
@@ -146,18 +147,6 @@ pub fn looks_like_dtls_handshake(payload: &[u8]) -> bool {
     }
     let version = u16::from_be_bytes([payload[1], payload[2]]);
     matches!(version, 0xfeff | 0xfefd | 0xfefc)
-}
-
-/// QUIC Initial long header, including a coalesced Initial after another
-/// long-header packet.
-pub fn looks_like_quic_initial(payload: &[u8]) -> bool {
-    if quic_initial_at(payload) {
-        return true;
-    }
-    match skip_quic_long(payload) {
-        Some(rest) if !rest.is_empty() => quic_initial_at(rest),
-        _ => false,
-    }
 }
 
 fn tls_record_header(payload: &[u8]) -> Option<(u8, u16, usize)> {
@@ -308,9 +297,111 @@ pub fn parse_client_hello_sni(hello: &[u8]) -> Option<Vec<String>> {
         if typ == EXT_SERVER_NAME {
             names.extend(parse_server_name(&hello[offset..end])?);
         }
+        if typ == EXT_QUIC_TP && !quic_tp_stays_in_hello(hello, offset, end) {
+            return None;
+        }
         offset = end;
     }
     Some(names)
+}
+
+/// tshark 4.6.9 ssl_dissect_hnd_hello_ext_quic_transport_parameters reads
+/// fixed widths and varints past a parameter's length. A read past the hello
+/// throws and drops later extensions, so a parameter that may do that is
+/// unproved, as is the draft -26 encoding and gQUIC tag parsing.
+fn quic_tp_stays_in_hello(hello: &[u8], start: usize, end: usize) -> bool {
+    let data = &hello[start..end];
+    if data.len() >= 6
+        && 2 + usize::from(u16::from_be_bytes([data[0], data[1]])) == data.len()
+        && 6 + usize::from(u16::from_be_bytes([data[4], data[5]])) <= data.len()
+    {
+        return false;
+    }
+    let mut offset = start;
+    while offset < end {
+        let Some((typ, n)) = varint_u64(&hello[offset..]) else {
+            return false;
+        };
+        offset += n;
+        let Some((len, n)) = varint_u64(&hello[offset..]) else {
+            return false;
+        };
+        offset += n;
+        let len = len as u32 as usize; // parameter_length is uint32_t
+                                       // Bytes the handler reads from the value start. A varint read takes
+                                       // the width its first byte gives; with no first byte it throws.
+        let varint = |at: usize| hello.get(at).map(|b| 1usize << (b >> 6));
+        let reach = match typ {
+            0x4751 => return false,
+            0x02 => Some(16),
+            // ssl_add_vector checks the CID length against the extension end
+            // and stops there; otherwise the CID and a 16-byte token follow.
+            0x0d => hello.get(offset + 24).map(|&cl| {
+                let cl = usize::from(cl);
+                if cl > 20 || offset + 25 + cl > end {
+                    25
+                } else {
+                    25 + cl + 16
+                }
+            }),
+            0x4752 => Some(4),
+            0x11 | 0xff73db => Some(4 + len.saturating_sub(4).div_ceil(4) * 4),
+            0x1000 => varint(offset).and_then(|a| varint(offset + a).map(|b| a + b)),
+            0x01
+            | 0x03..=0x0b
+            | 0x0e
+            | 0x20
+            | 0x1057
+            | 0x3127
+            | 0x7158
+            | 0xde1a
+            | 0xff00
+            | 0x9f81a176
+            | 0xff03de1a
+            | 0xff04de1a
+            | 0xff04de1b
+            | 0x0f73_9bbc_1b66_6d04
+            | 0x0f73_9bbc_1b66_6d07
+            | 0x0f73_9bbc_1b66_6d09
+            | 0x0f73_9bbc_1b66_6d11
+            | 0x0f73_9bbc_1b66_6d0c
+            | 0x0f73_9bbc_1b66_6d0d => varint(offset),
+            _ => Some(0),
+        };
+        let Some(reach) = reach else {
+            return false;
+        };
+        match offset.checked_add(len.max(reach)) {
+            Some(read_end) if read_end <= hello.len() => {}
+            _ => return false,
+        }
+        offset += len;
+    }
+    true
+}
+
+fn varint_u64(bytes: &[u8]) -> Option<(u64, usize)> {
+    let first = *bytes.first()?;
+    let n = 1usize << (first >> 6);
+    let mut value = u64::from(first & 0x3f);
+    for b in bytes.get(1..n)? {
+        value = (value << 8) | u64::from(*b);
+    }
+    Some((value, n))
+}
+
+/// One whole ClientHello handshake message, nothing after it. QUIC CRYPTO
+/// data reuses the TCP hello rules, including an uncertain last extension.
+pub(crate) fn hello_names(msg: &[u8]) -> Option<(Vec<String>, Option<&'static str>)> {
+    if msg.len() < 4 || msg[0] != HANDSHAKE_CLIENT_HELLO || 4 + u24(&msg[1..4]) != msg.len() {
+        return None;
+    }
+    let body = &msg[4..];
+    let names = parse_client_hello_sni(body)?;
+    Some((
+        names,
+        last_ext_uncertain(body).then_some("tls-hello-ext-uncertain"),
+    ))
 }
 
 fn last_ext_uncertain(hello: &[u8]) -> bool {
@@ -417,57 +508,7 @@ fn u24(bytes: &[u8]) -> usize {
     ((bytes[0] as usize) << 16) | ((bytes[1] as usize) << 8) | bytes[2] as usize
 }
 
-fn quic_initial_at(bytes: &[u8]) -> bool {
-    if bytes.len() < 6 {
-        return false;
-    }
-    let first = bytes[0];
-    if first & 0xc0 != 0xc0 {
-        return false;
-    }
-    if (first >> 4) & 0x03 != 0 {
-        return false;
-    }
-    let version = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-    if version == 0 {
-        return false;
-    }
-    let dcid_len = bytes[5] as usize;
-    if dcid_len > 20 || bytes.len() < 7 + dcid_len {
-        return false;
-    }
-    let scid_len = bytes[6 + dcid_len] as usize;
-    scid_len <= 20 && bytes.len() >= 7 + dcid_len + scid_len
-}
-
-fn skip_quic_long(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() < 6 {
-        return None;
-    }
-    let first = bytes[0];
-    if first & 0xc0 != 0xc0 {
-        return None;
-    }
-    let dcid_len = bytes[5] as usize;
-    if dcid_len > 20 || bytes.len() < 7 + dcid_len {
-        return None;
-    }
-    let scid_len = bytes[6 + dcid_len] as usize;
-    let mut offset = 7 + dcid_len + scid_len;
-    if scid_len > 20 || offset > bytes.len() {
-        return None;
-    }
-    let ty = (first >> 4) & 0x03;
-    if ty == 0 {
-        let (token_len, n) = quic_varint(&bytes[offset..])?;
-        offset = offset.checked_add(n)?.checked_add(token_len)?;
-    }
-    let (packet_len, n) = quic_varint(bytes.get(offset..)?)?;
-    offset = offset.checked_add(n)?.checked_add(packet_len)?;
-    bytes.get(offset..)
-}
-
-fn quic_varint(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn quic_varint(bytes: &[u8]) -> Option<(usize, usize)> {
     let first = *bytes.first()?;
     let n = 1usize << (first >> 6);
     if bytes.len() < n {
