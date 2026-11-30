@@ -4,7 +4,7 @@
 
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
-use reader::quic::{client_initial_keys, hp_mask, nonce};
+use reader::quic::{client_initial_keys, hp_mask, nonce, server_initial_keys};
 
 use crate::packets::*;
 
@@ -21,6 +21,11 @@ pub struct Initial<'a> {
     pub pn: u32,
     pub pn_len: usize,
     pub frames: Vec<u8>,
+    /// Seal as the server, with keys from this client DCID.
+    pub server_of: Option<&'a [u8]>,
+    /// Client keys from this DCID instead of `dcid`, as on a later Initial
+    /// sent to the server's CID.
+    pub key_dcid: Option<&'a [u8]>,
 }
 
 impl<'a> Initial<'a> {
@@ -32,6 +37,8 @@ impl<'a> Initial<'a> {
             pn: 0,
             pn_len: 1,
             frames,
+            server_of: None,
+            key_dcid: None,
         }
     }
 
@@ -43,7 +50,11 @@ impl<'a> Initial<'a> {
     /// Seal with a chosen unprotected first byte. Header protection still
     /// covers only the low nibble, so a cleared fixed bit stays visible.
     pub fn seal_first(&self, first: u8) -> Vec<u8> {
-        let keys = client_initial_keys(self.version, self.dcid).unwrap();
+        let keys = match self.server_of {
+            Some(dcid) => server_initial_keys(self.version, dcid),
+            None => client_initial_keys(self.version, self.key_dcid.unwrap_or(self.dcid)),
+        }
+        .unwrap();
         let mut header = vec![first];
         header.extend_from_slice(&self.version.to_be_bytes());
         header.push(self.dcid.len() as u8);

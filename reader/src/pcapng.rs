@@ -61,7 +61,19 @@ fn shb_version(bytes: &[u8], offset: usize, big_endian: bool) -> Result<(), Faul
     }
 }
 
-fn blocks(bytes: &[u8], mut big_endian: bool, mut offset: usize) -> Capture<'_> {
+fn blocks(bytes: &[u8], big_endian: bool, offset: usize) -> Capture<'_> {
+    let mut secrets = false;
+    let mut capture = walk_blocks(bytes, big_endian, offset, &mut secrets);
+    capture.secrets = secrets;
+    capture
+}
+
+fn walk_blocks<'a>(
+    bytes: &'a [u8],
+    mut big_endian: bool,
+    mut offset: usize,
+    secrets: &mut bool,
+) -> Capture<'a> {
     let mut frames = Vec::new();
     let mut interfaces = Vec::new();
     let mut after_packet = false;
@@ -76,6 +88,7 @@ fn blocks(bytes: &[u8], mut big_endian: bool, mut offset: usize) -> Capture<'_> 
             }
         };
         big_endian = endian;
+        *secrets |= block_type == DSB_TYPE;
         if is_packet(block_type) {
             after_packet = true;
         }

@@ -1,8 +1,6 @@
-//! QUIC v1/v2 client Initial SNI from one datagram, matching tshark 4.6.9
-//! packet-quic.c. Only a fresh connection is proved: the first datagram on
-//! its UDP conversation, with a DCID no earlier long header used.
-
-use std::collections::HashSet;
+//! QUIC v1/v2 Initial protection and client Initial SNI from one datagram,
+//! matching tshark 4.6.9 packet-quic.c. `quic_seen.rs` decides whether a
+//! datagram starts a fresh connection; this file reads it.
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;
@@ -11,11 +9,10 @@ use aes_gcm::{Aes128Gcm, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-use crate::ip_src::{FlowHost, TcpFlow};
+use crate::quic_wire::{long_header, packets, Kind, Long};
+pub use crate::quic_wire::{looks_like_quic_initial, V1, V2};
 use crate::tls_sni::{hello_names, quic_varint};
 
-const V1: u32 = 0x0000_0001;
-const V2: u32 = 0x6b33_43cf;
 const SALT_V1: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
     0xcc, 0xbb, 0x7f, 0x0a,
@@ -24,9 +21,6 @@ const SALT_V2: [u8; 20] = [
     0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
     0xf9, 0xbd, 0x2e, 0xd9,
 ];
-const MAX_CID: usize = 20;
-/// ATSC 3.0 LLS, whose SLT feeds the ALC heuristic.
-const LLS_PORT: u16 = 4937;
 const TAG: usize = 16;
 const FRAME_PADDING: u8 = 0x00;
 const FRAME_PING: u8 = 0x01;
@@ -51,15 +45,24 @@ pub struct InitialKeys {
 /// Client Initial keys from the first client Initial DCID (RFC 9001 5.2,
 /// RFC 9369 3.3.1).
 pub fn client_initial_keys(version: u32, dcid: &[u8]) -> Option<InitialKeys> {
+    initial_keys(version, dcid, "client in")
+}
+
+/// Server Initial keys, from the same client DCID.
+pub fn server_initial_keys(version: u32, dcid: &[u8]) -> Option<InitialKeys> {
+    initial_keys(version, dcid, "server in")
+}
+
+fn initial_keys(version: u32, dcid: &[u8], side: &str) -> Option<InitialKeys> {
     let (salt, prefix) = match version {
         V1 => (&SALT_V1, "quic"),
         V2 => (&SALT_V2, "quicv2"),
         _ => return None,
     };
     let initial = Hkdf::<Sha256>::new(Some(salt), dcid);
-    let mut client = [0u8; 32];
-    expand_label(&initial, "client in", &mut client)?;
-    let secret = Hkdf::<Sha256>::from_prk(&client).ok()?;
+    let mut secret = [0u8; 32];
+    expand_label(&initial, side, &mut secret)?;
+    let secret = Hkdf::<Sha256>::from_prk(&secret).ok()?;
     let mut keys = InitialKeys {
         key: [0; 16],
         iv: [0; 12],
@@ -98,207 +101,15 @@ pub fn nonce(iv: &[u8; 12], pn: u64) -> [u8; 12] {
     out
 }
 
-/// One long header up to the packet number. Lengths are checked against `bytes`.
-struct Long<'a> {
-    first: u8,
-    version: u32,
-    dcid: &'a [u8],
-    pn_offset: usize,
-    /// End of this packet: `pn_offset` plus the Length field.
-    end: usize,
-}
-
-fn long_header(bytes: &[u8]) -> Option<Long<'_>> {
-    let first = *bytes.first()?;
-    if first & 0x80 == 0 {
-        return None;
-    }
-    let version = u32::from_be_bytes(bytes.get(1..5)?.try_into().ok()?);
-    let dcid_len = *bytes.get(5)? as usize;
-    let dcid = bytes.get(6..6 + dcid_len)?;
-    let scid_at = 6 + dcid_len;
-    let scid_len = *bytes.get(scid_at)? as usize;
-    let mut offset = scid_at + 1 + scid_len;
-    bytes.get(..offset)?;
-    let (token, n) = quic_varint(bytes.get(offset..)?)?;
-    offset = offset.checked_add(n)?.checked_add(token)?;
-    let (len, n) = quic_varint(bytes.get(offset..)?)?;
-    let pn_offset = offset.checked_add(n)?;
-    let end = pn_offset.checked_add(len)?;
-    Some(Long {
-        first,
-        version,
-        dcid,
-        pn_offset,
-        end,
-    })
-}
-
-fn is_initial(first: u8, version: u32) -> bool {
-    let ty = (first >> 4) & 0x03;
-    match version {
-        V1 => ty == 0,
-        V2 => ty == 1,
-        _ => false,
-    }
-}
-
-/// Every DCID and SCID in the coalesced long headers of one datagram.
-fn cids(mut bytes: &[u8], out: &mut Vec<Vec<u8>>) {
-    while let Some(&first) = bytes.first() {
-        if first & 0x80 == 0 || bytes.len() < 7 {
-            return;
-        }
-        let dcid_len = bytes[5] as usize;
-        if let Some(dcid) = bytes.get(6..6 + dcid_len) {
-            out.push(dcid.to_vec());
-        }
-        let scid_at = 6 + dcid_len;
-        let Some(&scid_len) = bytes.get(scid_at) else {
-            return;
-        };
-        if let Some(scid) = bytes.get(scid_at + 1..scid_at + 1 + scid_len as usize) {
-            out.push(scid.to_vec());
-        }
-        match long_header(bytes) {
-            Some(h) if h.end < bytes.len() => bytes = &bytes[h.end..],
-            _ => return,
-        }
-    }
-}
-
-/// Connection state tshark 4.6.9 keeps across datagrams, as a superset.
-#[derive(Default)]
-pub(crate) struct QuicSeen {
-    /// UDP conversations already carrying a datagram.
-    flows: HashSet<TcpFlow>,
-    /// UDP conversations that `dissect_quic_heur` claimed on a fresh Initial.
-    quic_flows: HashSet<TcpFlow>,
-    /// Host pairs with any other UDP, an IP fragment, or an ICMP quote. A
-    /// wildcard conversation such as a TFTP request's may cover a later flow.
-    tainted: HashSet<(FlowHost, FlowHost)>,
-    /// Endpoints of any other UDP. Wildcard conversations (TFTP, SNMP,
-    /// L2TP, and others) keep one endpoint of the packet that made them.
-    ends: HashSet<(FlowHost, u16)>,
-    /// Every CID seen in a long header.
-    cids: HashSet<Vec<u8>>,
-    /// tshark may hold state fin cannot see: ATSC LLS tables (udp 4937) that
-    /// let ALC claim any address, or IP fin does not walk.
-    blind: bool,
-}
-
-fn pair(a: FlowHost, b: FlowHost) -> (FlowHost, FlowHost) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
-impl QuicSeen {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn taint_hosts(&mut self, a: FlowHost, b: FlowHost) {
-        self.tainted.insert(pair(a, b));
-    }
-
-    pub(crate) fn blind(&mut self) {
-        self.blind = true;
-    }
-
-    /// Record this datagram and say whether it may start a fresh QUIC
-    /// connection: a new conversation between untainted hosts, and a DCID
-    /// no earlier long header used.
-    pub(crate) fn fresh(&mut self, flow: Option<TcpFlow>, payload: &[u8]) -> bool {
-        let new_flow = match flow {
-            Some(f) => {
-                if f.sport == LLS_PORT || f.dport == LLS_PORT {
-                    self.blind = true;
-                }
-                self.flows.insert(f)
-                    && !self.blind
-                    && !self.tainted.contains(&pair(f.src, f.dst))
-                    && !self.ends.contains(&(f.src, f.sport))
-                    && !self.ends.contains(&(f.dst, f.dport))
-            }
-            None => false,
-        };
-        let new_dcid = long_header(payload)
-            .map(|h| !h.dcid.is_empty() && !self.cids.contains(h.dcid))
-            .unwrap_or(false);
-        let mut seen = Vec::new();
-        cids(payload, &mut seen);
-        self.cids.extend(seen);
-        new_flow && new_dcid
-    }
-
-    /// `dissect_quic_heur` claimed this flow and set QUIC as its dissector.
-    pub(crate) fn claim(&mut self, flow: TcpFlow) {
-        self.quic_flows.insert(flow);
-    }
-
-    /// Any UDP datagram not on a claimed QUIC flow taints its host pair.
-    pub(crate) fn after(&mut self, flow: Option<TcpFlow>) {
-        if let Some(f) = flow {
-            if !self.quic_flows.contains(&f) {
-                self.taint_flow(f);
-            }
-        }
-    }
-
-    pub(crate) fn taint_flow(&mut self, f: TcpFlow) {
-        if f.sport == LLS_PORT || f.dport == LLS_PORT {
-            self.blind = true;
-        }
-        self.taint_hosts(f.src, f.dst);
-        self.ends.insert((f.src, f.sport));
-        self.ends.insert((f.dst, f.dport));
-    }
-}
-
-/// SNI from a client Initial that starts a fresh connection. The caller has
-/// already proved that tshark reaches `dissect_quic` with no connection.
-pub fn client_initial_sni(payload: &[u8]) -> QuicSni {
-    let Some(h) = long_header(payload) else {
-        return QuicSni::Count("quic");
-    };
-    if !is_initial(h.first, h.version) || h.dcid.len() > MAX_CID || h.end > payload.len() {
-        return QuicSni::Count("quic");
-    }
-    if rest_has_initial(&payload[h.end..], h.dcid) {
-        return QuicSni::Count("quic-coalesced");
-    }
-    let Some(plain) = decrypt(&payload[..h.end], &h) else {
-        return QuicSni::Count("quic");
-    };
-    crypto_hello(&plain)
-}
-
-/// A later coalesced Initial on the same DCID could carry more CRYPTO.
-fn rest_has_initial(rest: &[u8], dcid: &[u8]) -> bool {
-    let mut bytes = rest;
-    while !bytes.is_empty() {
-        let Some(h) = long_header(bytes) else {
-            return bytes[0] & 0x80 != 0;
-        };
-        if h.dcid != dcid {
-            return false;
-        }
-        if is_initial(h.first, h.version) || h.version != V1 && h.version != V2 {
-            return true;
-        }
-        if h.end >= bytes.len() {
-            return false;
-        }
-        bytes = &bytes[h.end..];
-    }
-    false
-}
-
-fn decrypt(packet: &[u8], h: &Long<'_>) -> Option<Vec<u8>> {
-    let keys = client_initial_keys(h.version, h.dcid)?;
+/// Remove header protection and open one Initial packet, with the packet
+/// number rebuilt from `max_pn` as quic_set_full_packet_number does (0 on a
+/// new connection). Returns the plaintext and the full packet number.
+pub(crate) fn open(
+    packet: &[u8],
+    h: &Long<'_>,
+    keys: &InitialKeys,
+    max_pn: u64,
+) -> Option<(Vec<u8>, u64)> {
     let sample = packet.get(h.pn_offset + 4..h.pn_offset + 20)?;
     let mask = hp_mask(&keys.hp, sample);
     let first = h.first ^ (mask[0] & 0x0f);
@@ -309,10 +120,15 @@ fn decrypt(packet: &[u8], h: &Long<'_>) -> Option<Vec<u8>> {
     }
     let mut header = packet[..header_len].to_vec();
     header[0] = first;
-    let mut pn: u64 = 0;
+    let mut truncated: u64 = 0;
     for i in 0..pn_len {
         header[h.pn_offset + i] ^= mask[1 + i];
-        pn = (pn << 8) | u64::from(header[h.pn_offset + i]);
+        truncated = (truncated << 8) | u64::from(header[h.pn_offset + i]);
+    }
+    let pn = full_pn(max_pn, truncated, 8 * pn_len as u32);
+    // quic_decrypt_message writes the full number back into the AAD.
+    for i in 0..pn_len {
+        header[header_len - 1 - i] = (pn >> (8 * i)) as u8;
     }
     let tag_at = packet.len() - TAG;
     let mut body = packet[header_len..tag_at].to_vec();
@@ -326,7 +142,49 @@ fn decrypt(packet: &[u8], h: &Long<'_>) -> Option<Vec<u8>> {
             Tag::from_slice(&packet[tag_at..]),
         )
         .ok()?;
-    Some(body)
+    Some((body, pn))
+}
+
+/// packet-quic.c quic_pkt_adjust_pkt_num.
+fn full_pn(max: u64, pn: u64, bits: u32) -> u64 {
+    let k = if max == u64::MAX { max } else { max + 1 };
+    let u = k & !((1u64 << bits) - 1);
+    let a = u | pn;
+    let b = (u.wrapping_add(1u64 << bits)) | pn;
+    let a1 = a.abs_diff(k);
+    let b1 = b.abs_diff(k);
+    if a1 < b1 {
+        a
+    } else {
+        b
+    }
+}
+
+/// SNI from a client Initial that starts a fresh connection. The caller has
+/// already proved that tshark reaches `dissect_quic` with no connection.
+pub fn client_initial_sni(payload: &[u8]) -> QuicSni {
+    let Some(h) = long_header(payload) else {
+        return QuicSni::Count("quic");
+    };
+    if h.kind != Kind::Initial || h.overrun {
+        return QuicSni::Count("quic");
+    }
+    let (coalesced, unread) = packets(payload);
+    if unread
+        || coalesced
+            .iter()
+            .skip(1)
+            .any(|(_, p)| p.kind == Kind::Initial)
+    {
+        return QuicSni::Count("quic-coalesced");
+    }
+    let Some(keys) = client_initial_keys(h.version, h.dcid) else {
+        return QuicSni::Count("quic");
+    };
+    let Some((plain, _)) = open(&payload[..h.end], &h, &keys, 0) else {
+        return QuicSni::Count("quic");
+    };
+    crypto_hello(&plain)
 }
 
 /// PADDING and PING around exactly one CRYPTO frame at offset 0 that holds
@@ -373,27 +231,39 @@ fn crypto_frame(plain: &[u8], at: usize) -> Option<(&[u8], usize)> {
 mod tests {
     use super::*;
 
-    /// RFC 9001 A.1 and RFC 9369 A.1 client keys for DCID 8394c8f03e515708.
+    const DCID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+
+    /// RFC 9001 A.1 and RFC 9369 A.1 keys for DCID 8394c8f03e515708.
     #[test]
-    fn client_keys_match_rfc_vectors() {
-        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
-        let v1 = client_initial_keys(V1, &dcid).unwrap();
+    fn initial_keys_match_rfc_vectors() {
+        let v1 = client_initial_keys(V1, &DCID).unwrap();
         assert_eq!(hex(&v1.key), "1f369613dd76d5467730efcbe3b1a22d");
         assert_eq!(hex(&v1.iv), "fa044b2f42a3fd3b46fb255c");
         assert_eq!(hex(&v1.hp), "9f50449e04a0e810283a1e9933adedd2");
-        let v2 = client_initial_keys(V2, &dcid).unwrap();
+        let v2 = client_initial_keys(V2, &DCID).unwrap();
         assert_eq!(hex(&v2.key), "8b1a0bc121284290a29e0971b5cd045d");
         assert_eq!(hex(&v2.iv), "91f73e2351d8fa91660e909f");
         assert_eq!(hex(&v2.hp), "45b95e15235d6f45a6b19cbcb0294ba9");
+        let server = server_initial_keys(V1, &DCID).unwrap();
+        assert_eq!(hex(&server.key), "cf3a5331653c364c88f0f379b6067e37");
+        assert_eq!(hex(&server.iv), "0ac1493ca1905853b0bba03e");
+        assert_eq!(hex(&server.hp), "c206b8d9b9f0f37644430b490eeaa314");
     }
 
     /// RFC 9001 A.2 header protection sample and mask.
     #[test]
     fn hp_mask_matches_rfc_vector() {
-        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
-        let keys = client_initial_keys(V1, &dcid).unwrap();
+        let keys = client_initial_keys(V1, &DCID).unwrap();
         let sample = unhex("d1b1c98dd7689fb8ec11d242b123dc9b");
         assert_eq!(hex(&hp_mask(&keys.hp, &sample)[..5]), "437b9aec36");
+    }
+
+    #[test]
+    fn full_pn_matches_quic_pkt_adjust_pkt_num() {
+        assert_eq!(full_pn(0, 0xff, 8), 0xff);
+        assert_eq!(full_pn(0, 0xffff_ffff, 32), 0xffff_ffff);
+        assert_eq!(full_pn(300, 45, 8), 301);
+        assert_eq!(full_pn(300, 200, 8), 456); // tshark only tries u and u + 2^n
     }
 
     #[test]
